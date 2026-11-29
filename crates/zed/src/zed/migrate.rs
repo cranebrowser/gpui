@@ -1,6 +1,8 @@
 use anyhow::{Context as _, Result};
 use editor::Editor;
 use fs::Fs;
+use futures::FutureExt as _;
+use futures::channel::oneshot;
 use gpui::WeakEntity;
 use migrator::{migrate_keymap, migrate_settings};
 use settings::{KeymapFile, Settings, SettingsStore};
@@ -247,7 +249,7 @@ impl Render for MigrationBanner {
                                 cx.background_spawn(write_keymap_migration(fs.clone()))
                             }
                             Some(MigrationType::Settings) => {
-                                cx.background_spawn(write_settings_migration(fs.clone()))
+                                enqueue_settings_migration(fs.clone(), cx)
                             }
                             None => unreachable!(),
                         };
@@ -300,27 +302,342 @@ async fn write_keymap_migration(fs: Arc<dyn Fs>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn write_settings_migration(fs: Arc<dyn Fs>) -> Result<()> {
-    let old_text = SettingsStore::load_settings(&fs).await?;
-    let Ok(Some(new_text)) = migrate_settings(&old_text) else {
-        return Ok(());
-    };
+const MAX_SETTINGS_MIGRATION_ATTEMPTS: usize = 3;
+
+pub(super) fn enqueue_settings_migration(fs: Arc<dyn Fs>, cx: &mut App) -> Task<Result<()>> {
+    let (result_tx, result_rx) = oneshot::channel::<Result<()>>();
+    cx.global::<SettingsStore>()
+        .enqueue_settings_file_job(move |cx| {
+            async move {
+                let result = cx.background_spawn(write_settings_migration(fs)).await;
+                result_tx.send(result).ok();
+                Ok(())
+            }
+            .boxed_local()
+        });
+    cx.background_spawn(async move {
+        result_rx
+            .await
+            .context("the settings migration job was dropped")?
+    })
+}
+
+pub(super) async fn write_settings_migration(fs: Arc<dyn Fs>) -> Result<()> {
     let settings_path = paths::settings_file().as_path();
-    if fs.is_file(settings_path).await {
-        fs.atomic_write(paths::settings_backup_file().to_path_buf(), old_text)
+    let lock_path = paths::settings_sync_dir().join("write.lock");
+    for _ in 0..MAX_SETTINGS_MIGRATION_ATTEMPTS {
+        let (expected_bytes, old_text, existed) = match fs.load(settings_path).await {
+            Ok(text) => (text.as_bytes().to_vec(), text, true),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                (
+                    Vec::new(),
+                    settings::initial_user_settings_content().to_string(),
+                    false,
+                )
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(new_text) = migrate_settings(&old_text)? else {
+            return Ok(());
+        };
+        settings_sync::ensure_migration_keeps_exclusions(&old_text, &new_text)?;
+        if existed {
+            let backed_up = fs
+                .atomic_write_if_unchanged_with_guard(
+                    paths::settings_backup_file().to_path_buf(),
+                    None,
+                    old_text.into_bytes(),
+                    settings_path.to_path_buf(),
+                    expected_bytes.clone(),
+                    lock_path.clone(),
+                )
+                .await
+                .with_context(|| {
+                    "Failed to create settings backup in home directory".to_string()
+                })?;
+            if !backed_up {
+                continue;
+            }
+        }
+        let written = fs
+            .atomic_write_if_unchanged(
+                settings_path.to_path_buf(),
+                Some(expected_bytes),
+                new_text.into_bytes(),
+                lock_path.clone(),
+            )
             .await
-            .with_context(|| "Failed to create settings backup in home directory".to_string())?;
-        let resolved_path = fs
-            .canonicalize(settings_path)
-            .await
-            .with_context(|| format!("Failed to canonicalize settings path {:?}", settings_path))?;
-        fs.atomic_write(resolved_path.clone(), new_text)
-            .await
-            .with_context(|| format!("Failed to write settings to file {:?}", resolved_path))?;
-    } else {
-        fs.atomic_write(settings_path.to_path_buf(), new_text)
-            .await
-            .with_context(|| format!("Failed to write settings to file {:?}", settings_path))?;
+            .with_context(|| format!("Failed to write settings to file {settings_path:?}"))?;
+        if written {
+            return Ok(());
+        }
     }
-    Ok(())
+    anyhow::bail!("The settings file changed while it was updated, try again")
+}
+
+#[cfg(test)]
+mod tests {
+    use fs::FakeFs;
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    use super::*;
+
+    const LEGACY_SETTINGS: &str = r#"{
+  "context_servers": {
+    "a": {
+      "command": {
+        "path": "server",
+        "args": []
+      }
+    }
+  }
+}"#;
+
+    #[gpui::test]
+    async fn test_settings_migration_keeps_moved_settings_out_of_the_sync(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let legacy_text = serde_json::to_string_pretty(&json!({
+            "settings_sync": { "exclude": ["/context_servers/private/command/args"] },
+            "context_servers": {
+                "private": { "command": { "path": "server", "args": ["--token=SECRET"] } }
+            }
+        }))
+        .unwrap();
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": legacy_text.clone() }),
+        )
+        .await;
+
+        let result = write_settings_migration(fs.clone()).await;
+
+        let migrated_text = migrate_settings(&legacy_text).unwrap().unwrap();
+        let refusal =
+            settings_sync::ensure_migration_keeps_exclusions(&legacy_text, &migrated_text);
+        assert_eq!(
+            (
+                result.map_err(|error| error.to_string()),
+                fs.load(paths::settings_file()).await.unwrap(),
+                fs.is_file(paths::settings_backup_file()).await,
+            ),
+            (
+                refusal.map_err(|error| error.to_string()),
+                legacy_text,
+                false,
+            )
+        );
+    }
+
+    #[gpui::test(iterations = 20)]
+    async fn test_settings_migration_keeps_a_concurrent_save(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": LEGACY_SETTINGS }),
+        )
+        .await;
+        let saved_text = r#"{ "theme": "One Dark" }"#;
+
+        let migration = cx.background_spawn(write_settings_migration(fs.clone()));
+        let save = cx.background_spawn({
+            let fs = fs.clone();
+            async move {
+                fs.atomic_write(paths::settings_file().clone(), saved_text.to_string())
+                    .await
+            }
+        });
+        let (migrated, saved) = futures::join!(migration, save);
+        saved.unwrap();
+
+        assert_eq!(
+            (
+                migrated.map_err(|error| error.to_string()),
+                fs.load(paths::settings_file()).await.unwrap(),
+            ),
+            (Ok(()), saved_text.to_string())
+        );
+    }
+
+    #[gpui::test(iterations = 20)]
+    async fn test_settings_migration_retries_and_preserves_concurrent_legacy_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": LEGACY_SETTINGS }),
+        )
+        .await;
+        let concurrent_legacy = r#"{
+  "theme": "One Dark",
+  "context_servers": {
+    "a": {
+      "command": {
+        "path": "server",
+        "args": []
+      }
+    }
+  }
+}"#;
+
+        let migration = cx.background_spawn(write_settings_migration(fs.clone()));
+        let save = cx.background_spawn({
+            let fs = fs.clone();
+            async move {
+                fs.atomic_write(
+                    paths::settings_file().clone(),
+                    concurrent_legacy.to_string(),
+                )
+                .await
+            }
+        });
+        let (migrated, saved) = futures::join!(migration, save);
+        migrated.unwrap();
+        saved.unwrap();
+
+        let final_text = fs.load(paths::settings_file()).await.unwrap();
+        let expected_migrated = migrate_settings(concurrent_legacy).unwrap().unwrap();
+        assert!(
+            final_text == expected_migrated || final_text == concurrent_legacy,
+            "unexpected final settings text: {final_text}"
+        );
+    }
+
+    #[gpui::test(iterations = 20)]
+    async fn test_overlapping_settings_migrations_both_succeed(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": LEGACY_SETTINGS }),
+        )
+        .await;
+
+        let (first, second) = futures::join!(
+            cx.background_spawn(write_settings_migration(fs.clone())),
+            cx.background_spawn(write_settings_migration(fs.clone())),
+        );
+
+        assert_eq!(
+            (
+                first.map_err(|error| error.to_string()),
+                second.map_err(|error| error.to_string()),
+                fs.load(paths::settings_file()).await.unwrap(),
+                fs.load(paths::settings_backup_file()).await.unwrap(),
+            ),
+            (
+                Ok(()),
+                Ok(()),
+                migrate_settings(LEGACY_SETTINGS).unwrap().unwrap(),
+                LEGACY_SETTINGS.to_string(),
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_settings_migration_propagates_parse_errors(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let invalid_settings = r#"{ "theme": "#;
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": invalid_settings }),
+        )
+        .await;
+
+        let result = write_settings_migration(fs.clone()).await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs.load(paths::settings_file()).await.unwrap(),
+            invalid_settings
+        );
+        assert!(!fs.is_file(paths::settings_backup_file()).await);
+    }
+
+    #[gpui::test(iterations = 20)]
+    async fn test_settings_migration_does_not_overwrite_backup_after_concurrent_change(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        let existing_backup = r#"{ "theme": "Saved Backup" }"#;
+        let saved_text = r#"{ "theme": "One Dark" }"#;
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({
+                "settings.json": LEGACY_SETTINGS,
+                "settings_backup.json": existing_backup,
+            }),
+        )
+        .await;
+
+        let migration = cx.background_spawn(write_settings_migration(fs.clone()));
+        let save = cx.background_spawn({
+            let fs = fs.clone();
+            async move {
+                fs.atomic_write(paths::settings_file().clone(), saved_text.to_string())
+                    .await
+            }
+        });
+        let (migrated, saved) = futures::join!(migration, save);
+        migrated.unwrap();
+        saved.unwrap();
+
+        let final_settings = fs.load(paths::settings_file()).await.unwrap();
+        let final_backup = fs.load(paths::settings_backup_file()).await.unwrap();
+        assert_eq!(final_settings, saved_text);
+        assert!(
+            final_backup == existing_backup || final_backup == LEGACY_SETTINGS,
+            "unexpected backup content: {final_backup}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_enqueue_settings_migration_serializes_with_settings_store_updates(
+        cx: &mut TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            paths::config_dir(),
+            json!({ "settings.json": LEGACY_SETTINGS }),
+        )
+        .await;
+        cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            store.set_user_settings(LEGACY_SETTINGS, cx).unwrap();
+            cx.set_global(store);
+        });
+
+        let (migration, update) = cx.update(|cx| {
+            let migration = enqueue_settings_migration(fs.clone(), cx);
+            let update = cx
+                .global::<SettingsStore>()
+                .update_settings_file_with_completion(fs.clone(), |settings, _| {
+                    settings.vim_mode = Some(true);
+                });
+            (migration, update)
+        });
+        migration.await.unwrap();
+        update.await.unwrap().unwrap();
+
+        let final_text = fs.load(paths::settings_file()).await.unwrap();
+        let parsed = serde_json::from_str::<serde_json::Value>(&final_text).unwrap();
+        assert_eq!(
+            (
+                parsed.get("vim_mode"),
+                parsed
+                    .pointer("/context_servers/a/command")
+                    .and_then(|value| value.as_str()),
+                fs.load(paths::settings_backup_file()).await.unwrap(),
+            ),
+            (
+                Some(&json!(true)),
+                Some("server"),
+                LEGACY_SETTINGS.to_string(),
+            )
+        );
+    }
 }
