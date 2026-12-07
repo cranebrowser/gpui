@@ -531,6 +531,7 @@ mod tests {
                     PlatformInput::KeyUp(KeyUpEvent {
                         keystroke: Keystroke::parse_with_os(key, cx.platform_info().os)
                             .expect("valid test keystroke"),
+                        native_key_code: None,
                     }),
                     cx,
                 );

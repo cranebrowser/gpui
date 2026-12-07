@@ -412,7 +412,10 @@ impl WindowsWindowInner {
 
     fn handle_syskeyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let input = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke,
+                native_key_code: None,
+            })
         })?;
         let mut func = self.state.callbacks.input.take()?;
 
@@ -435,6 +438,7 @@ impl WindowsWindowInner {
                     keystroke,
                     is_held: lparam.0 & (0x1 << 30) > 0,
                     prefer_character_input,
+                    native_key_code: None,
                 })
             },
         ) else {
@@ -454,7 +458,10 @@ impl WindowsWindowInner {
 
     fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
-            PlatformInput::KeyUp(KeyUpEvent { keystroke })
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke,
+                native_key_code: None,
+            })
         }) else {
             return Some(1);
         };
@@ -828,6 +835,7 @@ impl WindowsWindowInner {
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: current_modifiers(),
                     capslock: current_capslock(),
+                    native_key_code: None,
                 });
                 func(input);
                 this.state.callbacks.input.set(Some(func));
@@ -1565,6 +1573,7 @@ where
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock: current_capslock(),
+                native_key_code: None,
             }))
         }
         VK_PACKET => None,
@@ -1581,6 +1590,7 @@ where
             Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock,
+                native_key_code: None,
             }))
         }
         vkey => {

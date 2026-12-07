@@ -32,6 +32,12 @@ pub struct KeyDownEvent {
     /// Whether to prefer character input over keybindings for this keystroke.
     /// In some cases, like AltGr on Windows, modifiers are significant for character input.
     pub prefer_character_input: bool,
+
+    /// The platform's own code for the physical key, which does not change with
+    /// the keyboard layout. On macOS it is the virtual key code of the event
+    /// (`NSEvent.keyCode`). It is `None` for an event that no physical key
+    /// made, and on a platform that does not fill it yet.
+    pub native_key_code: Option<u32>,
 }
 
 impl Sealed for KeyDownEvent {}
@@ -47,6 +53,12 @@ impl KeyEvent for KeyDownEvent {}
 pub struct KeyUpEvent {
     /// The keystroke that was released.
     pub keystroke: Keystroke,
+
+    /// The platform's own code for the physical key, which does not change with
+    /// the keyboard layout. On macOS it is the virtual key code of the event
+    /// (`NSEvent.keyCode`). It is `None` for an event that no physical key
+    /// made, and on a platform that does not fill it yet.
+    pub native_key_code: Option<u32>,
 }
 
 impl Sealed for KeyUpEvent {}
@@ -64,6 +76,12 @@ pub struct ModifiersChangedEvent {
     pub modifiers: Modifiers,
     /// The new state of the capslock key
     pub capslock: Capslock,
+
+    /// The platform's own code for the modifier key that changed, which tells
+    /// the left key from the right key. On macOS it is the virtual key code of
+    /// the event (`NSEvent.keyCode`). It is `None` for an event that no
+    /// physical key made, and on a platform that does not fill it yet.
+    pub native_key_code: Option<u32>,
 }
 
 impl Sealed for ModifiersChangedEvent {}

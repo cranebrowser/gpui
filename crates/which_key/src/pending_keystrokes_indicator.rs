@@ -796,6 +796,7 @@ mod tests {
                         },
                         is_held: false,
                         prefer_character_input,
+                        native_key_code: None,
                     }),
                     cx,
                 )

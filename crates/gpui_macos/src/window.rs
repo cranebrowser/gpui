@@ -1,6 +1,7 @@
 use crate::{
     BoolExt, MacDisplay, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
-    TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
+    TISGetInputSourceProperty, WindowFrameSource,
+    events::{is_key_of_held_modifier, platform_input_from_native},
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     ns_string, renderer,
 };
@@ -3266,14 +3267,19 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock,
+                native_key_code,
             }) => {
-                // Only raise modifiers changed event when they have actually changed
+                // Only raise modifiers changed event when they have actually changed.
+                // The other key of a modifier that is down (the right Shift while the
+                // left Shift is down) changes no flag, so its event always goes on.
                 if let Some(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: prev_modifiers,
                     capslock: prev_capslock,
+                    native_key_code: _,
                 })) = &lock.previous_modifiers_changed_event
                     && prev_modifiers == modifiers
                     && prev_capslock == capslock
+                    && !is_key_of_held_modifier(*native_key_code, modifiers)
                 {
                     return;
                 }
@@ -3927,6 +3933,7 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
             keystroke,
             is_held: false,
             prefer_character_input: false,
+            native_key_code: None,
         }));
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }

@@ -1142,6 +1142,7 @@ impl X11Client {
                         ModifiersChangedEvent {
                             modifiers,
                             capslock,
+                            native_key_code: None,
                         },
                     ));
                 }
@@ -1212,6 +1213,7 @@ impl X11Client {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    native_key_code: None,
                 }));
             }
             Event::KeyRelease(event) => {
@@ -1234,7 +1236,10 @@ impl X11Client {
                     keystroke
                 };
                 drop(state);
-                window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
+                window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent {
+                    keystroke,
+                    native_key_code: None,
+                }));
             }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;

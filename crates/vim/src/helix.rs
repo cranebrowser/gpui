@@ -2055,6 +2055,7 @@ mod test {
                     keystroke,
                     is_held: false,
                     prefer_character_input: false,
+                    native_key_code: None,
                 }),
                 cx,
             )

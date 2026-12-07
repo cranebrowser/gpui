@@ -98,6 +98,23 @@ pub(crate) fn key_to_menu_equivalent(key: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf16(&[code as u16]).unwrap())
 }
 
+/// Says whether `native_key_code` is one of the two keys of a modifier that is
+/// down in `modifiers`.
+///
+/// A modifier with a left key and a right key has one flag. While one key is
+/// down, a press or a release of the other key changes no flag, so only the
+/// key code of the event tells that a key moved.
+pub(crate) fn is_key_of_held_modifier(native_key_code: Option<u32>, modifiers: &Modifiers) -> bool {
+    // The virtual key codes of `Carbon.HIToolbox/Events.h` (`kVK_Shift` and so on).
+    match native_key_code {
+        Some(0x38 | 0x3C) => modifiers.shift,
+        Some(0x3B | 0x3E) => modifiers.control,
+        Some(0x3A | 0x3D) => modifiers.alt,
+        Some(0x37 | 0x36) => modifiers.platform,
+        _ => false,
+    }
+}
+
 fn read_modifiers(native_event: &NSEvent) -> Modifiers {
     let modifiers = native_event.modifierFlags();
     let control = modifiers.contains(NSEventModifierFlags::Control);
@@ -141,15 +158,18 @@ pub(crate) unsafe fn platform_input_from_native(
                             .modifierFlags()
                             .contains(NSEventModifierFlags::CapsLock),
                     },
+                    native_key_code: Some(u32::from(native_event.keyCode())),
                 }))
             }
             NSEventType::KeyDown => Some(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke: parse_keystroke(native_event),
                 is_held: native_event.isARepeat(),
                 prefer_character_input: false,
+                native_key_code: Some(u32::from(native_event.keyCode())),
             })),
             NSEventType::KeyUp => Some(PlatformInput::KeyUp(KeyUpEvent {
                 keystroke: parse_keystroke(native_event),
+                native_key_code: Some(u32::from(native_event.keyCode())),
             })),
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
